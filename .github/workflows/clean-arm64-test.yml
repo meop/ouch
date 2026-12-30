@@ -1,0 +1,101 @@
+name: Windows ARM64 without the VC++ runtime
+
+on:
+  push:
+    branches: [clean-arm64-test]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: windows-11-arm
+    timeout-minutes: 60
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v7.0.1
+
+      - name: Find libclang for bindgen
+        run: |
+          $dirs = @("$env:ProgramFiles\LLVM\bin") + @(Get-ChildItem "$env:ProgramFiles\Microsoft Visual Studio\*\*\VC\Tools\Llvm\ARM64\bin" -Directory -ErrorAction Ignore | ForEach-Object FullName)
+          $dir = $dirs | Where-Object { Test-Path "$_\libclang.dll" } | Select-Object -First 1
+          if (-not $dir) { throw "no libclang.dll in: $dirs" }
+          "LIBCLANG_PATH=$dir" | Tee-Object -Append $env:GITHUB_ENV
+
+      - name: Build the PR (release profile and features)
+        run: |
+          rustup toolchain install stable --profile minimal -t aarch64-pc-windows-msvc
+          cargo +stable build --locked --release --target aarch64-pc-windows-msvc --no-default-features --features unrar,use_zlib,use_zstd_thin,bzip3
+          if ($LASTEXITCODE) { exit 1 }
+          New-Item -ItemType Directory C:\t\old, C:\t\new | Out-Null
+          Copy-Item target\aarch64-pc-windows-msvc\release\ouch.exe C:\t\new\
+
+      - name: Download the 0.8.3 release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          gh release download 0.8.3 -R ouch-org/ouch -p ouch-aarch64-pc-windows-msvc.zip -D C:\t
+          if ($LASTEXITCODE) { exit 1 }
+          Expand-Archive C:\t\ouch-aarch64-pc-windows-msvc.zip C:\t\x
+          $exe = @(Get-ChildItem C:\t\x -Recurse -Filter ouch.exe)
+          if ($exe.Count -ne 1) { throw "expected one ouch.exe, found $($exe.Count)" }
+          Copy-Item $exe[0].FullName C:\t\old\
+          Get-FileHash C:\t\ouch-aarch64-pc-windows-msvc.zip, C:\t\old\ouch.exe, C:\t\new\ouch.exe | Format-List Hash, Path
+
+      - name: Compare with and without the runtime
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $sys = "$env:SystemRoot\System32"
+          # Only Windows folders, so no other copy of the runtime can be found
+          $env:PATH = "$sys;$env:SystemRoot"
+          # Children inherit this: a load failure returns its code and shows no dialog
+          Add-Type -Namespace W -Name K -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetErrorMode(uint m);'
+          [void][W.K]::SetErrorMode(0x8003)
+
+          function Run($exe, $argList) {
+            $p = Start-Process $exe $argList -NoNewWindow -PassThru
+            $null = $p.Handle
+            if (-not $p.WaitForExit(60000)) { $p.Kill(); throw "$exe timed out" }
+            $code = '0x{0:X8}' -f $p.ExitCode
+            Write-Host "$exe $argList -> $code"
+            $code
+          }
+          function Expect($got, $want) { if ($got -ne $want) { throw "expected $want, got $got" } }
+
+          $os = Get-CimInstance Win32_OperatingSystem
+          Write-Host "$($os.Caption) $($os.Version) $($os.OSArchitecture)"
+
+          Write-Host "`n== Runtime installed"
+          Expect (Run C:\t\old\ouch.exe '--version') '0x00000000'
+          Expect (Run C:\t\new\ouch.exe '--version') '0x00000000'
+
+          Write-Host "`n== Removing the runtime from System32"
+          $dlls = @(Get-ChildItem "$sys\*" -Include msvcp140*.dll, vcruntime140*.dll, concrt140.dll, vccorlib140.dll)
+          if (-not $dlls) { throw 'the runtime was not installed to begin with' }
+          foreach ($d in $dlls) {
+            & "$sys\takeown.exe" /f $d.FullName | Out-Null
+            & "$sys\icacls.exe" $d.FullName /grant '*S-1-5-32-544:F' | Out-Null
+            Rename-Item $d.FullName "$($d.Name).off"
+            Write-Host "removed $($d.Name) $($d.VersionInfo.FileVersion)"
+          }
+          foreach ($n in 'msvcp140.dll', 'vcruntime140.dll') { if (Test-Path "$sys\$n") { throw "$n is still there" } }
+
+          Write-Host "`n== Runtime missing (0xC0000135 is STATUS_DLL_NOT_FOUND)"
+          Expect (Run C:\t\old\ouch.exe '--version') '0xC0000135'
+          Expect (Run C:\t\new\ouch.exe '--version') '0x00000000'
+
+          Write-Host "`n== PR build round trips, runtime missing"
+          Set-Location C:\t
+          New-Item -ItemType Directory in | Out-Null
+          Set-Content in\a.txt ((1..5000 | ForEach-Object { "line $_" }) -join "`n")
+          $want = (Get-FileHash in\a.txt).Hash
+          foreach ($f in 'tar', 'zip', '7z', 'tar.gz', 'tar.bz2', 'tar.bz3', 'tar.xz', 'tar.zst', 'tar.lz4', 'tar.sz', 'tar.br') {
+            Expect (Run C:\t\new\ouch.exe "--yes compress in\a.txt a.$f") '0x00000000'
+            Expect (Run C:\t\new\ouch.exe "--yes decompress a.$f --dir out-$f") '0x00000000'
+            $got = @(Get-ChildItem "out-$f" -Recurse -Filter a.txt)
+            if ($got.Count -ne 1 -or (Get-FileHash $got[0].FullName).Hash -ne $want) { throw "$f round trip differs" }
+            Write-Host "$f ok"
+          }
+          Write-Host "`nAll checks passed"
